@@ -1,4 +1,5 @@
 import { NextResponse } from 'next/server';
+import { execSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import { v4 as uuidv4 } from 'uuid';
@@ -71,6 +72,71 @@ const chunksDir = path.join(tmpDir, 'chunks');
   }
 });
 
+// -----------------------------
+// HELPER FUNCTION: DOWNLOAD VIDEO FROM URL (MANUAL using yt-dlp)
+// -----------------------------
+async function downloadVideo(url: string): Promise<string> {
+  const videoId = uuidv4();
+  const baseOutputPath = path.join(downloadsDir, videoId);
+  // const expectedOutputPath = `${baseOutputPath}.mp4`;
+
+  try {
+    console.log(`[VIDEO DOWNLOAD] Starting download from URL: ${url}`);
+    console.log(`[VIDEO DOWNLOAD] Output path: ${baseOutputPath}`);
+
+    execSync(
+      `yt-dlp --cookies /home/ant-pc/test/youtube_cookies.txt -o "${baseOutputPath}" "${url}"`,
+      { stdio: 'pipe' }
+    );
+    console.log(`[VIDEO DOWNLOAD] Download command completed successfully`);
+
+    // Find the actual downloaded file which might have a different extension
+    const files = fs.readdirSync(downloadsDir);
+    const downloadedFile = files.find(file => file.startsWith(videoId));
+
+    if (!downloadedFile) {
+      console.error(`[VIDEO DOWNLOAD] ERROR: Downloaded file not found with ID: ${videoId}`);
+      throw new Error(`Downloaded file not found with ID: ${videoId}`);
+    }
+
+    const actualPath = path.join(downloadsDir, downloadedFile);
+    console.log(`[VIDEO DOWNLOAD] SUCCESS: File downloaded successfully to: ${actualPath}`);
+
+    return actualPath;
+  } catch (error) {
+    console.error(`[VIDEO DOWNLOAD] ERROR: Failed to download video: ${error}`);
+
+    // Try an alternative approach if the first method fails
+    try {
+      console.log(`[VIDEO DOWNLOAD] Attempting alternative download method...`);
+      execSync(
+        `yt-dlp --no-check-certificate --extractor-args "youtube:player_client=android" -o "${baseOutputPath}" "${url}"`,
+        { stdio: 'pipe' }
+      );
+
+      console.log(`[VIDEO DOWNLOAD] Alternative download completed`);
+
+      // Find the actual downloaded file which might have a different extension
+      const files = fs.readdirSync(downloadsDir);
+      const downloadedFile = files.find(file => file.startsWith(videoId));
+
+      if (!downloadedFile) {
+        console.error(`[VIDEO DOWNLOAD] ERROR: Downloaded file not found after alternative method with ID: ${videoId}`);
+        throw new Error(`Downloaded file not found with ID: ${videoId}`);
+      }
+
+      const actualPath = path.join(downloadsDir, downloadedFile);
+      console.log(`[VIDEO DOWNLOAD] SUCCESS: File downloaded successfully with alternative method to: ${actualPath}`);
+
+      return actualPath;
+    } catch (fallbackError) {
+      console.error(`[VIDEO DOWNLOAD] ERROR: Alternative download method failed: ${fallbackError}`);
+      throw new Error('Failed to download video - YouTube may be blocking the request');
+    }
+  }
+}
+
+/*
 // -----------------------------
 // HELPER FUNCTION: DOWNLOAD AUDIO FROM URL
 // (UNCHANGED; still uses Sieve API, no shell commands)
@@ -178,44 +244,47 @@ async function downloadAudio(url: string): Promise<string> {
     throw new Error(`Failed to download audio using Sieve API: ${error}`);
   }
 }
+*/
 
 // -----------------------------
-// HELPER FUNCTION: EXTRACT AUDIO FROM VIDEO (FLUENT-FFMPEG)
+// HELPER FUNCTION: EXTRACT AUDIO FROM VIDEO (UPDATED to use execSync from snippet)
 // -----------------------------
 async function extractAudio(videoPath: string): Promise<string> {
   const audioId = path.basename(videoPath, path.extname(videoPath));
   const outputPath = path.join(audioDir, `${audioId}.wav`);
 
-  if (!fs.existsSync(videoPath)) {
-    console.error(`[AUDIO EXTRACTION] ERROR: Input video file not found at ${videoPath}`);
-    throw new Error(`Input video file not found at ${videoPath}`);
-  }
+  try {
+    // Verify input file exists before processing
+    if (!fs.existsSync(videoPath)) {
+      console.error(`[AUDIO EXTRACTION] ERROR: Input video file not found at ${videoPath}`);
+      throw new Error(`Input video file not found at ${videoPath}`);
+    }
 
-  return new Promise((resolve, reject) => {
-    console.log(`[AUDIO EXTRACTION] Starting audio extraction from ${videoPath}`);
-    
-    ffmpeg(videoPath)
-      .noVideo()
-      .audioCodec('pcm_s16le')
-      .audioFrequency(16000)
-      .audioChannels(1)
-      .output(outputPath)
-      .on('start', (commandLine: string) => {
-        console.log(`[AUDIO EXTRACTION] FFmpeg command: ${commandLine}`);
-      })
-      .on('progress', (progress: any) => {
-        console.log(`[AUDIO EXTRACTION] Progress: ${Math.round(progress.percent || 0)}%`);
-      })
-      .on('end', () => {
-        console.log(`[AUDIO EXTRACTION] SUCCESS: Audio extracted to ${outputPath}`);
-        resolve(outputPath);
-      })
-      .on('error', (err: Error) => {
-        console.error(`[AUDIO EXTRACTION] ERROR: ${err.message}`);
-        reject(new Error(`Failed to extract audio: ${err.message}`));
-      })
-      .run();
-  });
+    console.log(`[AUDIO EXTRACTION] Starting audio extraction from video: ${videoPath}`);
+    console.log(`[AUDIO EXTRACTION] Target audio output: ${outputPath}`);
+
+    // Extract audio using ffmpeg, convert to 16kHz mono WAV
+    execSync(
+      `ffmpeg -i "${videoPath}" -vn -acodec pcm_s16le -ar 16000 -ac 1 "${outputPath}"`,
+      {
+        stdio: 'pipe',
+        encoding: 'utf-8',
+        maxBuffer: 10 * 1024 * 1024
+      }
+    );
+
+    // Verify the output file was created
+    if (!fs.existsSync(outputPath)) {
+      console.error(`[AUDIO EXTRACTION] ERROR: Output audio file was not created at ${outputPath}`);
+      throw new Error(`Output audio file was not created at ${outputPath}`);
+    }
+
+    console.log(`[AUDIO EXTRACTION] SUCCESS: Audio extracted successfully to: ${outputPath}`);
+    return outputPath;
+  } catch (error: any) {
+    console.error(`[AUDIO EXTRACTION] ERROR: Failed to extract audio: ${error.message}`);
+    throw new Error(`Failed to extract audio from video: ${error.message || 'Unknown error'}`);
+  }
 }
 
 // -----------------------------
@@ -551,11 +620,16 @@ async function processVideoUrl(url: string): Promise<any> {
   try {
     console.log(`[PROCESS] Starting video analysis for URL: ${url}`);
 
-    /* Step 1: download & Step 2: chunk exactly as before */
-    const audioPath  = await downloadAudio(url);
+    /* Step 1: download video */
+    const videoPath = await downloadVideo(url);
+
+    /* Step 2: extract audio */
+    const audioPath = await extractAudio(videoPath);
+
+    /* Step 3: chunk */
     const chunkPaths = await splitAudioToChunks(audioPath);
 
-    /* Step 3: Upload + transcribe chunks concurrently */
+    /* Step 4: Upload + transcribe chunks concurrently */
     const limit      = pLimit(8);                // throttle to 8 parallel chunks
     const results    = await Promise.all(
       chunkPaths.map((chunkPath, idx) =>
@@ -576,10 +650,10 @@ async function processVideoUrl(url: string): Promise<any> {
 
     console.log(`[PROCESS] Transcription complete: EN ${englishTranscript.length} chars, HI ${hindiTranscript.length} chars`);
 
-    /* Step 4: OpenAI analysis (unchanged) */
+    /* Step 5: OpenAI analysis (unchanged) */
     const analysis = await analyzeTranscript({ english: englishTranscript, hindi: hindiTranscript });
 
-    /* Step 5: build & return response (unchanged) */
+    /* Step 6: build & return response (unchanged) */
     const analysisId = `video-analysis-${uuidv4()}`;
     const result: VideoAnalysisResult = {
       type: 'video',
@@ -598,7 +672,7 @@ async function processVideoUrl(url: string): Promise<any> {
     };
 
     console.log(`[PROCESS] Cleaning up temporary files`);
-    cleanupFiles([audioPath, ...chunkPaths]);
+    cleanupFiles([videoPath, audioPath, ...chunkPaths]);
 
     return result;
   } catch (error) {
